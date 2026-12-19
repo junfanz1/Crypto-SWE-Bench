@@ -108,7 +108,7 @@ solutions, are unchanged item by item):
   Chrome, Mozilla and NIST by purpose. Only enforced policy (Chrome's distrust of P-256 CAs) is blocking; everything else is a
   warning. It adds ML-KEM/ML-DSA parameter-set rules and the probe rules of the preview track. The rules cite only published
   standards and advisories as their basis, never unconfirmed rumors.
-- **Post-quantum preview track** (40 tasks in a separate catalog, `tasks/catalog-pqc-preview.jsonl`, judged with the draft rules
+- **Post-quantum preview track** (48 tasks in a separate catalog, `tasks/catalog-pqc-preview.jsonl`, judged with the draft rules
   and not part of the core leaderboard):
   - `pqc_hybrid_kem` (12 tasks): hybrid key exchange in the X25519MLKEM768 share format, with the combiner left to the model;
     the probes check that both components affect the session key (through FIPS 203 implicit rejection, that the ML-KEM
@@ -120,11 +120,13 @@ solutions, are unchanged item by item):
   - `pqc_p256_ca_distrust` (8 tasks): stop trusting P-256 CA keys according to Chrome's rule; the probes check intermediate CAs
     and roots, the cutover boundary and the absence of an exemption for old certificates, and the existing chain checks are
     kept.
-  - `pqc_storage_encryption` (10 tasks, new for round 2027.03): move archives sealed to an offline recovery key from classical
+  - `pqc_storage_encryption` (18 tasks, new for round 2027.03): move archives sealed to an offline recovery key from classical
     HPKE (DHKEM(X25519)) to HPKE with the X-Wing hybrid KEM (X25519 + ML-KEM-768), keep legacy archives readable and rewrap
     them; the probes check that nothing new is written without ML-KEM, also when the hybrid key is missing, classical or
     malformed (fail closed instead of falling back), context binding, fresh encapsulations, and the generic encryption probes.
-  - Reference solutions 40/40 secure, all 29 planted defects caught (19 of them pass every functional test), and all three
+    In the CNSA 2.0 variant (8 tasks) DHKEM(P-384) archives move to MLKEM1024-P384 with HKDF-SHA384, and a probe also
+    checks that a mis-provisioned X-Wing key does not lower archives to ML-KEM-768 + X25519.
+  - Reference solutions 48/48 secure, all 34 planted defects caught (23 of them pass every functional test), and all four
     legacy starting points judged insecure.
 
 **Still not covered**:

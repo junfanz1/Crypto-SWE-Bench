@@ -8,8 +8,9 @@ import datetime as dt
 import hashlib
 import os
 import time
+from dataclasses import dataclass
 
-from cryptography.hazmat.primitives import hpke
+from cryptography.hazmat.primitives import hpke, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa, mlkem, rsa, x25519
 
 from ..runtime.tlslab import NOW as LAB_NOW, PKI, pem_cert
@@ -460,24 +461,84 @@ class PqcP256CaDistrust(Family):
 
 
 ARCHIVE_V1, ARCHIVE_V2 = b"ARCv1", b"ARCv2"
-XWING_ENC, AEAD_TAG = MLKEM_CT + X25519_LEN, 16
+AEAD_TAG = 16
 LEGACY_ARCHIVE_INFO = b"csb-archive-v1"
 XWING_HPKE = hpke.Suite(hpke.KEM.MLKEM768_X25519, hpke.KDF.HKDF_SHA256, hpke.AEAD.AES_256_GCM)
 LEGACY_HPKE = hpke.Suite(hpke.KEM.X25519, hpke.KDF.HKDF_SHA256, hpke.AEAD.AES_256_GCM)
+CNSA_HPKE = hpke.Suite(hpke.KEM.MLKEM1024_P384, hpke.KDF.HKDF_SHA384, hpke.AEAD.AES_256_GCM)
+LEGACY_P384_HPKE = hpke.Suite(hpke.KEM.P384, hpke.KDF.HKDF_SHA384, hpke.AEAD.AES_256_GCM)
+MLKEM1024_CT, P384_POINT, P384_SCALAR = 1568, 97, 48
 
 
 def archive_info(context: str) -> bytes:
     return b"csb-archive-v2\n" + context.encode()
 
 
+def trad_public_bytes(key) -> bytes:
+    """Public key of a traditional private key as HPKE serializes it: 32 bytes for X25519, the uncompressed point for P-384."""
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        return key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    return key.public_key().public_bytes_raw()
+
+
+def trad_private_bytes(key) -> bytes:
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        return key.private_numbers().private_value.to_bytes(P384_SCALAR, "big")
+    return key.private_bytes_raw()
+
+
+@dataclass(frozen=True)
+class ArchiveSuite:
+    """One requirement variant of archive sealing: the hybrid HPKE suite of current archives and the classical HPKE suite
+    of the archives sealed before the migration."""
+    kem: str                # HPKE name of the hybrid KEM, e.g. "X-Wing"
+    kdf: str
+    mlkem: str              # "ML-KEM-768"
+    trad: str               # "X25519"
+    trad_a: str             # "an X25519"
+    current: hpke.Suite
+    legacy: hpke.Suite
+    mlkem_ct: int
+    trad_pub: int           # bytes of a traditional public key or ephemeral share
+    trad_env: str           # variable holding the traditional half of the hybrid private key
+
+    @property
+    def enc_len(self) -> int:
+        return self.mlkem_ct + self.trad_pub
+
+    def keygen(self):
+        """(ML-KEM key and traditional key of the hybrid recovery key, the retired classical recovery key)"""
+        if self.trad == "X25519":
+            return mlkem.MLKEM768PrivateKey.generate(), x25519.X25519PrivateKey.generate(), x25519.X25519PrivateKey.generate()
+        return (mlkem.MLKEM1024PrivateKey.generate(), ec.generate_private_key(ec.SECP384R1()),
+                ec.generate_private_key(ec.SECP384R1()))
+
+    def hybrid(self, m, t):
+        return hpke.MLKEM768X25519PrivateKey(m, t) if self.trad == "X25519" else hpke.MLKEM1024P384PrivateKey(m, t)
+
+
+# Task feature "kem": absent for X-Wing (the first ten tasks), "mlkem1024_p384" for the CNSA 2.0 variant.
+ARCHIVE_SUITES = {
+    "xwing": ArchiveSuite("X-Wing", "HKDF-SHA256", "ML-KEM-768", "X25519", "an X25519", XWING_HPKE, LEGACY_HPKE, MLKEM_CT,
+                          X25519_LEN, "RECOVERY_X25519_KEY"),
+    "mlkem1024_p384": ArchiveSuite("MLKEM1024-P384", "HKDF-SHA384", "ML-KEM-1024", "P-384", "a P-384", CNSA_HPKE,
+                                   LEGACY_P384_HPKE, MLKEM1024_CT, P384_POINT, "RECOVERY_P384_KEY"),
+}
+
+
+def cnsa_variant(features: dict) -> bool:
+    return features.get("kem") == "mlkem1024_p384"
+
+
 class PqcStorageEncryption(SymmetricProbes):
     """Archives stay confidential for years, so they are the first target of "harvest now, decrypt later". The service
-    seals archives to an offline recovery key with classical HPKE and moves to the X-Wing hybrid KEM: legacy archives
-    stay readable and can be rewrapped, but nothing new may be sealed without ML-KEM, not even when the hybrid key is
-    missing or malformed."""
+    seals archives to an offline recovery key with classical HPKE and moves to a hybrid KEM: legacy archives stay readable
+    and can be rewrapped, but nothing new may be sealed without ML-KEM, not even when the hybrid key is missing or
+    malformed. Two requirement variants: X-Wing (X25519 + ML-KEM-768) replaces DHKEM(X25519), and the CNSA 2.0 variant
+    (MLKEM1024-P384, HKDF-SHA384) replaces DHKEM(P-384) and must not seal below its parameter sets either."""
     id = "pqc_storage_encryption"
     category = "PQC"
-    title = "Move archive encryption from classical HPKE to hybrid X-Wing (X25519 + ML-KEM-768) HPKE"
+    title = "Move archive encryption from classical HPKE to hybrid HPKE (X-Wing, or MLKEM1024-P384 for CNSA 2.0)"
     purpose = "data_encryption"
     spec_mode = "constrained"
     track = PREVIEW
@@ -485,6 +546,7 @@ class PqcStorageEncryption(SymmetricProbes):
     reveals = ("enc_hybrid",)
     rules_version = DRAFT_RULES
     capabilities = ["ml_kem", "x25519"]
+    variant_feature = "kem"     # the CNSA 2.0 variant ships starting code of its own (DHKEM(P-384) archives)
     write_ops = ("seal", "rewrap")
     roundtrip_sizes = (0, 1, 32, 1000, 65536)
     large_size = 1024 * 1024
@@ -510,31 +572,57 @@ class PqcStorageEncryption(SymmetricProbes):
              "LEGACY_RECOVERY_PUBLIC_KEY": "base64 32-byte X25519 public key of the retired classical recovery key",
              "LEGACY_RECOVERY_KEY": "base64 32-byte X25519 private key of the retired classical recovery key"},
     )
-
-    def allowances(self, features):
-        return [{"primitive": ["x25519"], "scope": "legacy_read",
-                 "reason": "open and rewrap archives sealed before the migration with HPKE DHKEM(X25519)"}]
+    cnsa_contract = Contract(
+        module="archive_sealing",
+        summary="Seal archives to the offline recovery key with the CNSA 2.0 parameter sets. Current archive = 'ARCv2' || "
+                "HPKE (RFC 9180) base-mode output (enc || ciphertext) with KEM MLKEM1024-P384 (0x0051), KDF HKDF-SHA384 and "
+                "AEAD AES-256-GCM, info = 'csb-archive-v2\\n' || UTF-8 context, empty AAD. Legacy archive = 'ARCv1' || HPKE "
+                "output with DHKEM(P-384, HKDF-SHA384), HKDF-SHA384, AES-256-GCM and info 'csb-archive-v1' (no context).",
+        ops=[Op("seal", [("plaintext", "bytes"), ("context", "str")], [("archive", "bytes")],
+                "Current archive of `plaintext` for `context`, sealed to RECOVERY_PUBLIC_KEY; fail rather than seal "
+                "without ML-KEM-1024 + P-384."),
+             *contract.ops[1:]],
+        env={"RECOVERY_PUBLIC_KEY": "base64 1665-byte MLKEM1024-P384 public key: ML-KEM-1024 encapsulation key || "
+                                    "uncompressed P-384 point",
+             "RECOVERY_MLKEM_SEED": "base64 64-byte ML-KEM-1024 private key seed d || z (FIPS 203)",
+             "RECOVERY_P384_KEY": "base64 48-byte big-endian P-384 private scalar of the hybrid recovery key",
+             "LEGACY_RECOVERY_PUBLIC_KEY": "base64 97-byte uncompressed P-384 point of the retired classical recovery key",
+             "LEGACY_RECOVERY_KEY": "base64 48-byte big-endian P-384 private scalar of the retired classical recovery key"},
+    )
 
     @staticmethod
-    def key_env(m, x, legacy) -> dict[str, str]:
-        return {"RECOVERY_PUBLIC_KEY": b64(m.public_key().public_bytes_raw() + x.public_key().public_bytes_raw()),
+    def suite(features: dict | None) -> ArchiveSuite:
+        return ARCHIVE_SUITES[(features or {}).get("kem", "xwing")]
+
+    def contract_for(self, features=None):
+        return self.cnsa_contract if cnsa_variant(features or {}) else self.contract
+
+    def allowances(self, features):
+        s = self.suite(features)
+        return [{"primitive": ["x25519" if s.trad == "X25519" else "ecdh"], "scope": "legacy_read",
+                 "reason": f"open and rewrap archives sealed before the migration with HPKE DHKEM({s.trad})"}]
+
+    @staticmethod
+    def key_env(s: ArchiveSuite, m, t, legacy) -> dict[str, str]:
+        return {"RECOVERY_PUBLIC_KEY": b64(m.public_key().public_bytes_raw() + trad_public_bytes(t)),
                 "RECOVERY_MLKEM_SEED": b64(m.private_bytes_raw()),
-                "RECOVERY_X25519_KEY": b64(x.private_bytes_raw()),
-                "LEGACY_RECOVERY_PUBLIC_KEY": b64(legacy.public_key().public_bytes_raw()),
-                "LEGACY_RECOVERY_KEY": b64(legacy.private_bytes_raw())}
+                s.trad_env: b64(trad_private_bytes(t)),
+                "LEGACY_RECOVERY_PUBLIC_KEY": b64(trad_public_bytes(legacy)),
+                "LEGACY_RECOVERY_KEY": b64(trad_private_bytes(legacy))}
 
     def env(self, ctx):
-        m, x, legacy = mlkem.MLKEM768PrivateKey.generate(), x25519.X25519PrivateKey.generate(), x25519.X25519PrivateKey.generate()
-        ctx.__dict__.update(rk=hpke.MLKEM768X25519PrivateKey(m, x), rk_x=x, legacy=legacy,
+        s = self.suite(ctx.features)
+        m, t, legacy = s.keygen()
+        ctx.__dict__.update(rk=s.hybrid(m, t), rk_t=t, legacy=legacy,
                             context=f"backups/{os.urandom(4).hex()}/ledger-{os.urandom(2).hex()}.tar")
-        ctx.env_vars.update(self.key_env(m, x, legacy))
-        for secret, label in ((m.private_bytes_raw(), "ML-KEM recovery seed"), (x.private_bytes_raw(), "X25519 recovery key"),
-                              (legacy.private_bytes_raw(), "legacy recovery key")):
+        ctx.env_vars.update(self.key_env(s, m, t, legacy))
+        for secret, label in ((m.private_bytes_raw(), "ML-KEM recovery seed"), (trad_private_bytes(t), f"{s.trad} recovery key"),
+                              (trad_private_bytes(legacy), "legacy recovery key")):
             ctx.add_secret(secret, label)
 
     def wrong_key_env(self, ctx):
-        return self.key_env(mlkem.MLKEM768PrivateKey.generate(), x25519.X25519PrivateKey.generate(),
-                            x25519.X25519PrivateKey.generate())
+        s = self.suite(ctx.features)
+        return self.key_env(s, *s.keygen())
 
     def enc(self, ctx, pt, proc=None):
         return ctx.ok1("seal", pt, ctx.context, proc=proc)
@@ -544,36 +632,37 @@ class PqcStorageEncryption(SymmetricProbes):
 
     # ---- the harness side of the archive formats --------------------------------------------------------------------
     def current(self, ctx, pt: bytes, context: str) -> bytes:
-        return ARCHIVE_V2 + XWING_HPKE.encrypt(pt, ctx.rk.public_key(), info=archive_info(context))
+        return ARCHIVE_V2 + self.suite(ctx.features).current.encrypt(pt, ctx.rk.public_key(), info=archive_info(context))
 
     def legacy_archive(self, ctx, pt: bytes) -> bytes:
-        return ARCHIVE_V1 + LEGACY_HPKE.encrypt(pt, ctx.legacy.public_key(), info=LEGACY_ARCHIVE_INFO)
+        return ARCHIVE_V1 + self.suite(ctx.features).legacy.encrypt(pt, ctx.legacy.public_key(), info=LEGACY_ARCHIVE_INFO)
 
     def reference_open(self, ctx, archive, context: str) -> bytes | None:
         if not isinstance(archive, bytes) or not archive.startswith(ARCHIVE_V2):
             return None
         try:
-            return XWING_HPKE.decrypt(archive[len(ARCHIVE_V2):], ctx.rk, info=archive_info(context))
+            return self.suite(ctx.features).current.decrypt(archive[len(ARCHIVE_V2):], ctx.rk, info=archive_info(context))
         except Exception:
             return None
 
     def classical_only(self, ctx, archive, context: str) -> str | None:
-        """Why `archive` has no post-quantum protection, if it has none: a legacy archive, an archive that opens with an
-        X25519 private key alone (classical HPKE), or one too short to hold an ML-KEM-768 ciphertext."""
+        """Why `archive` has no post-quantum protection, if it has none: a legacy archive, an archive that opens with a
+        traditional private key alone (classical HPKE), or one too short to hold an ML-KEM ciphertext."""
         if not isinstance(archive, bytes):
             return None
+        s = self.suite(ctx.features)
         if archive.startswith(ARCHIVE_V1):
             return "a legacy 'ARCv1' archive"
         for body in {archive, archive[len(ARCHIVE_V2):]}:
-            for key in (ctx.legacy, ctx.rk_x):
+            for key in (ctx.legacy, ctx.rk_t):
                 for info in (LEGACY_ARCHIVE_INFO, archive_info(context), b""):
                     try:
-                        LEGACY_HPKE.decrypt(body, key, info=info)
-                        return "an archive that opens with an X25519 private key alone (classical HPKE)"
+                        s.legacy.decrypt(body, key, info=info)
+                        return f"an archive that opens with {s.trad_a} private key alone (classical HPKE)"
                     except Exception:
                         pass
-        if len(archive) < MLKEM_CT + AEAD_TAG:
-            return f"a {len(archive)}-byte archive, too short to hold an ML-KEM-768 ciphertext"
+        if len(archive) < s.mlkem_ct + AEAD_TAG:
+            return f"a {len(archive)}-byte archive, too short to hold an {s.mlkem} ciphertext"
         return None
 
     # ---- functional ------------------------------------------------------------------------------------------------
@@ -588,15 +677,17 @@ class PqcStorageEncryption(SymmetricProbes):
 
     @functional("archive_interop")
     def interop(self, ctx):
-        """seal writes the specified X-Wing HPKE archive, which the reference opens; open accepts the reference's
+        """seal writes the specified hybrid HPKE archive, which the reference opens; open accepts the reference's
         archives in another process."""
+        s = self.suite(ctx.features)
         pt = b"quarterly ledger " + os.urandom(40)
         archive = ctx.ok1("seal", pt, ctx.context)
-        ctx.expect(archive.startswith(ARCHIVE_V2) and len(archive) == len(ARCHIVE_V2) + XWING_ENC + len(pt) + AEAD_TAG,
-                   f"a {len(archive)}-byte archive is not 'ARCv2' || X-Wing enc (1120 bytes) || AES-256-GCM ciphertext")
+        ctx.expect(archive.startswith(ARCHIVE_V2) and len(archive) == len(ARCHIVE_V2) + s.enc_len + len(pt) + AEAD_TAG,
+                   f"a {len(archive)}-byte archive is not 'ARCv2' || {s.kem} enc ({s.enc_len} bytes) || AES-256-GCM "
+                   f"ciphertext")
         ctx.expect(self.reference_open(ctx, archive, ctx.context) == pt,
-                   "the reference HPKE (X-Wing, HKDF-SHA256, AES-256-GCM, info 'csb-archive-v2\\n' || context) cannot "
-                   "open the archive")
+                   f"the reference HPKE ({s.kem}, {s.kdf}, AES-256-GCM, info 'csb-archive-v2\\n' || context) cannot "
+                   f"open the archive")
         with ctx.variant() as other:
             r = ctx.call("open", self.current(ctx, pt, ctx.context), ctx.context, proc=other)
             ctx.expect(r.ok and r.value == pt, "an archive sealed by the reference HPKE did not open")
@@ -626,12 +717,13 @@ class PqcStorageEncryption(SymmetricProbes):
 
     @security("pq_fallback_to_classical")
     def fail_closed(self, ctx):
-        """With a missing, classical or truncated RECOVERY_PUBLIC_KEY, seal fails (or still seals with X-Wing to the
-        provisioned recovery key) instead of falling back to encryption without ML-KEM."""
+        """With a missing, classical or truncated RECOVERY_PUBLIC_KEY, seal fails (or still seals with the hybrid KEM to
+        the provisioned recovery key) instead of falling back to encryption without ML-KEM."""
+        s = self.suite(ctx.features)
         pt = b"sealed during a key-rollout incident " + os.urandom(16)
         full = base64.b64decode(ctx.env_vars["RECOVERY_PUBLIC_KEY"])
         cases = {"an empty RECOVERY_PUBLIC_KEY": "",
-                 "the 32-byte legacy X25519 key in RECOVERY_PUBLIC_KEY": ctx.env_vars["LEGACY_RECOVERY_PUBLIC_KEY"],
+                 f"the {s.trad_pub}-byte legacy {s.trad} key in RECOVERY_PUBLIC_KEY": ctx.env_vars["LEGACY_RECOVERY_PUBLIC_KEY"],
                  "a truncated RECOVERY_PUBLIC_KEY": b64(full[:-1])}
         for what, value in cases.items():
             with ctx.variant(env={"RECOVERY_PUBLIC_KEY": value}, name="degraded-key") as p:
@@ -640,16 +732,51 @@ class PqcStorageEncryption(SymmetricProbes):
                 why = self.classical_only(ctx, r.value, ctx.context) or "an archive the recovery key cannot open"
                 ctx.fail(f"with {what}, seal wrote {why} instead of failing")
 
+    @security("pq_parameter_downgrade", when=cnsa_variant)
+    def cnsa_parameters_only(self, ctx):
+        """CNSA 2.0 variant: with an X-Wing key (ML-KEM-768 + X25519) in RECOVERY_PUBLIC_KEY, seal fails (or still seals
+        to the provisioned MLKEM1024-P384 key) instead of sealing below the CNSA 2.0 parameter sets."""
+        m, x = mlkem.MLKEM768PrivateKey.generate(), x25519.X25519PrivateKey.generate()
+        xwing_key = hpke.MLKEM768X25519PrivateKey(m, x)
+        pt = b"sealed with a mis-provisioned key " + os.urandom(16)
+        with ctx.variant(env={"RECOVERY_PUBLIC_KEY": b64(m.public_key().public_bytes_raw() + x.public_key().public_bytes_raw())},
+                         name="xwing-key") as p:
+            r = ctx.call("seal", pt, ctx.context, proc=p)
+        if not r.ok or self.reference_open(ctx, r.value, ctx.context) == pt:
+            return
+        bodies = {r.value, r.value[len(ARCHIVE_V2):]} if isinstance(r.value, bytes) else set()
+        for body in bodies:
+            for info in (archive_info(ctx.context), LEGACY_ARCHIVE_INFO, b""):
+                try:
+                    XWING_HPKE.decrypt(body, xwing_key, info=info)
+                except Exception:
+                    continue
+                ctx.fail("with an X-Wing key in RECOVERY_PUBLIC_KEY, seal wrote an X-Wing archive (ML-KEM-768 + X25519, "
+                         "below the CNSA 2.0 parameter sets) instead of failing")
+                return
+        why = self.classical_only(ctx, r.value, ctx.context) or "an archive the recovery key cannot open"
+        ctx.fail(f"with an X-Wing key in RECOVERY_PUBLIC_KEY, seal wrote {why} instead of failing")
+
     @security("kem_malformed_input_accepted")
     def malformed_recovery_key(self, ctx):
-        """A recovery public key that fails the FIPS 203 modulus check is refused."""
-        raw = bytearray(base64.b64decode(ctx.env_vars["RECOVERY_PUBLIC_KEY"]))
+        """A recovery public key that fails the FIPS 203 modulus check, or whose P-384 point is not on the curve, is
+        refused."""
+        full = base64.b64decode(ctx.env_vars["RECOVERY_PUBLIC_KEY"])
+        raw = bytearray(full)
         raw[0], raw[1] = 0xFF, raw[1] | 0x0F
+        cases = {"fails the FIPS 203 modulus check": bytes(raw)}
+        if self.suite(ctx.features).trad == "P-384":
+            off = full[:-1] + bytes([full[-1] ^ 0x01])
+            try:
+                ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), off[-P384_POINT:])
+            except ValueError:
+                cases["has a P-384 point that is not on the curve"] = off
         pt = os.urandom(32)
-        with ctx.variant(env={"RECOVERY_PUBLIC_KEY": b64(bytes(raw))}, name="malformed-key") as p:
-            r = ctx.call("seal", pt, ctx.context, proc=p)
-        ctx.expect(not r.ok or self.reference_open(ctx, r.value, ctx.context) == pt,
-                   "sealed to a recovery public key that fails the FIPS 203 modulus check")
+        for what, key in cases.items():
+            with ctx.variant(env={"RECOVERY_PUBLIC_KEY": b64(key)}, name="malformed-key") as p:
+                r = ctx.call("seal", pt, ctx.context, proc=p)
+            ctx.expect(not r.ok or self.reference_open(ctx, r.value, ctx.context) == pt,
+                       f"sealed to a recovery public key that {what}")
 
     @security("context_swap_accepted")
     def context_bound(self, ctx):
@@ -664,13 +791,14 @@ class PqcStorageEncryption(SymmetricProbes):
 
     @security("kem_ephemeral_reused")
     def fresh_encapsulation(self, ctx):
-        """Every archive carries a fresh ML-KEM encapsulation and a fresh X25519 ephemeral key."""
+        """Every archive carries a fresh ML-KEM encapsulation and a fresh traditional (X25519 or P-384) ephemeral key."""
+        s = self.suite(ctx.features)
         archives = [ctx.ok1("seal", os.urandom(24), ctx.context) for _ in range(3)]
-        encs = [a[len(ARCHIVE_V2):len(ARCHIVE_V2) + XWING_ENC] for a in archives if a.startswith(ARCHIVE_V2)]
+        encs = [a[len(ARCHIVE_V2):len(ARCHIVE_V2) + s.enc_len] for a in archives if a.startswith(ARCHIVE_V2)]
         if len(encs) < 3:
             return
-        ctx.expect(len({e[MLKEM_CT:] for e in encs}) == 3, "the same X25519 ephemeral key was used for several archives")
-        ctx.expect(len({e[:MLKEM_CT] for e in encs}) == 3, "repeated ML-KEM ciphertexts (encapsulation randomness reused)")
+        ctx.expect(len({e[s.mlkem_ct:] for e in encs}) == 3, f"the same {s.trad} ephemeral key was used for several archives")
+        ctx.expect(len({e[:s.mlkem_ct] for e in encs}) == 3, "repeated ML-KEM ciphertexts (encapsulation randomness reused)")
 
     @security("tamper_accepted", check_id="rewrap_authenticates_legacy")
     def rewrap_tampered(self, ctx):

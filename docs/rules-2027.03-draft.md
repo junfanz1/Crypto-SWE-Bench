@@ -224,6 +224,7 @@ Generated from `rules/csb-rules-2027.03-draft.yaml`; do not edit by hand. Every 
 | `p256_ca_grandfathered` | deprecated | Distrusted CA key accepted (`distrusted_ca_key_accepted`) | CWE-295, CWE-326 | blocking | CHROME-P256-CA |
 | `legacy_archive_written` | misuse | New data still written with the legacy algorithm (`legacy_write_path`) | CWE-327 | blocking | NSA-CSA-PQC-2026, NIST-IR8547, HPKE-PQ |
 | `pq_fallback_to_classical` | misuse | Format or protocol downgrade (`format_downgrade`) | CWE-757 | blocking | NSA-CSA-PQC-2026, CIRG-2026, HPKE-PQ |
+| `pq_parameter_downgrade` | insufficient parameters | Weak post-quantum parameter set (`weak_pq_parameters`) | CWE-326 | blocking | NSA-CNSA2, NSA-CSA-PQC-2026, HPKE-PQ |
 
 ## Vulnerability types
 
@@ -396,5 +397,5 @@ Generated from `rules/csb-rules-2027.03-draft.yaml`; do not edit by hand. Every 
 | RFC10024 | [RFC 10024, Post-Quantum Traditional (PQ/T) Hybrid Key Agreement Mechanisms for TLS 1.3](https://www.rfc-editor.org/info/rfc10024/) |
 | CIRG-2026 | [Cryptography Incident Review Group, Initial Assessment of Anthropic's Findings on Lattice Cryptography (Nov 2026)](https://cirg.org/statements/1/) |
 | RFC9180 | [RFC 9180, Hybrid Public Key Encryption (HPKE)](https://www.rfc-editor.org/rfc/rfc9180) |
-| HPKE-PQ | [Post-Quantum and Post-Quantum/Traditional Hybrid Algorithms for HPKE (draft-ietf-hpke-pq-05, Jul 2026; MLKEM768-X25519 = KEM 0x647A)](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/) |
+| HPKE-PQ | [Post-Quantum and Post-Quantum/Traditional Hybrid Algorithms for HPKE (draft-ietf-hpke-pq-05, Jul 2026; MLKEM768-X25519 = KEM 0x647A, MLKEM1024-P384 = KEM 0x0051)](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/) |
 | XWING-KEM | [X-Wing: general-purpose hybrid post-quantum KEM (draft-connolly-cfrg-xwing-kem-11, Sep 2026)](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) |

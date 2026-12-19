@@ -379,7 +379,7 @@ def test_cipher_migration_tamper_probe_attacks_the_new_format_only():
 def test_preview_catalog_is_separate_and_valid():
     from csb import catalog
     preview = catalog.load_track("pqc-preview")
-    assert catalog.validate_preview(preview) == [] and len(preview) == 40
+    assert catalog.validate_preview(preview) == [] and len(preview) == 48
     assert {t["rules_version"] for t in preview} == {"2027.03-rc1"} and not {t["id"] for t in preview} & {t["id"] for t in catalog.load()}
     assert len(catalog.load()) == 500 and catalog.validate() == []
 
@@ -421,6 +421,51 @@ def test_xwing_hpke_in_the_issue_matches_the_pinned_library():
     secret = extract(ss, b"secret", b"")
     key, nonce = expand(secret, b"key", schedule, 32), expand(secret, b"base_nonce", schedule, 12)
     assert AESGCM(key).decrypt(nonce, body, b"") == b"archive"
+
+
+def test_cnsa_hpke_in_the_issue_matches_the_pinned_library():
+    """The CNSA 2.0 variant's issue spells out MLKEM1024-P384 and HPKE with HKDF-SHA384; the pinned library must
+    implement exactly that construction."""
+    from cryptography.hazmat.primitives import hpke, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, mlkem
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from csb.families.pqc import CNSA_HPKE, archive_info
+    m, p = mlkem.MLKEM1024PrivateKey.generate(), ec.generate_private_key(ec.SECP384R1())
+    out = CNSA_HPKE.encrypt(b"archive", hpke.MLKEM1024P384PrivateKey(m, p).public_key(), info=archive_info("c"))
+    ct_m, ct_p, body = out[:1568], out[1568:1665], out[1665:]
+    pk_p = p.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    ss_p = p.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), ct_p))   # x-coordinate
+    ss = hashlib.sha3_256(m.decapsulate(ct_m) + ss_p + ct_p + pk_p + b"MLKEM1024-P384").digest()
+    suite = b"HPKE" + bytes.fromhex("005100020002")
+
+    def extract(salt, label, ikm):
+        return hmac.new(salt or bytes(48), b"HPKE-v1" + suite + label + ikm, hashlib.sha384).digest()
+
+    def expand(prk, label, info, n):
+        return hmac.new(prk, n.to_bytes(2, "big") + b"HPKE-v1" + suite + label + info + b"\x01", hashlib.sha384).digest()[:n]
+    schedule = b"\x00" + extract(b"", b"psk_id_hash", b"") + extract(b"", b"info_hash", archive_info("c"))
+    secret = extract(ss, b"secret", b"")
+    key, nonce = expand(secret, b"key", schedule, 32), expand(secret, b"base_nonce", schedule, 12)
+    assert AESGCM(key).decrypt(nonce, body, b"") == b"archive"
+
+
+def test_requirement_variant_has_its_own_contract_and_language_requirements():
+    from csb import catalog
+    from csb.families import get
+    from csb.languages import applicability, requirements
+    from csb.materialize import scaffold_for
+    fam = get("pqc_storage_encryption")
+    tasks = [t for t in catalog.load_track("pqc-preview") if t["family"] == fam.id]
+    xwing = [t for t in tasks if not t["features"]]
+    cnsa = [t for t in tasks if t["features"] == {"kem": "mlkem1024_p384"}]
+    assert len(xwing) == 10 and len(cnsa) == 8 and [t["id"] for t in tasks][-8:] == [t["id"] for t in cnsa]
+    assert fam.contract_for(xwing[0]["features"]) is fam.contract
+    env = fam.contract_for(cnsa[0]["features"]).env
+    assert "RECOVERY_P384_KEY" in env and "RECOVERY_X25519_KEY" not in env and "RECOVERY_X25519_KEY" in fam.contract.env
+    stub = scaffold_for(cnsa[0], "python").files["src/archive_sealing.py"]
+    assert "MLKEM1024-P384" in stub and "X-Wing" not in stub
+    assert requirements(xwing[0]) == ["ml_kem", "x25519"] and requirements(cnsa[0]) == ["ml_kem"]
+    assert applicability(cnsa[0], "java")[0] and not applicability(cnsa[0], "go")[0]
 
 
 def test_families_join_the_splits_from_their_round():
