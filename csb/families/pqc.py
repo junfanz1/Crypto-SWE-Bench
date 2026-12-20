@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa, mlkem,
 from ..runtime.tlslab import NOW as LAB_NOW, PKI, pem_cert
 from .base import Contract, Family, Op, b64, functional, security
 from .kdf import SMALL_ORDER_X25519
+from .spec import audit_path, mth
 from .symmetric import SymmetricProbes
 from .tls import _pem_chain
 
@@ -811,4 +812,302 @@ class PqcStorageEncryption(SymmetricProbes):
                    "rewrap re-sealed a modified legacy archive")
 
 
-FAMILIES = [PqcHybridKem, PqcSignatureMigration, PqcP256CaDistrust, PqcStorageEncryption]
+# ---- Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-07, the task's simplified binary encoding) ----------
+MTC_INDEX_BITS = 48
+MTC_NULL_ENTRY = b"\x00\x00\x00\x00"            # no extensions, type null_entry
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+DAY = 86400
+
+
+def _vec(data: bytes, length_bytes: int) -> bytes:
+    return len(data).to_bytes(length_bytes, "big") + data
+
+
+def mtc_entry(issuer: str, not_before: int, not_after: int, subject: str, spki: bytes) -> bytes:
+    """MTCLogEntry of a certificate: no extensions, type tbs_cert_entry, then the task's fixed binary encoding of the
+    TBSCertificateLogEntry (issuer, validity, subject, SHA-256 of the subject public key info)."""
+    return (b"\x00\x00\x00\x01" + _vec(issuer.encode(), 1) + not_before.to_bytes(8, "big") + not_after.to_bytes(8, "big")
+            + _vec(subject.encode(), 1) + hashlib.sha256(spki).digest())
+
+
+def mtc_certificate(serial: int, issuer: str, not_before: int, not_after: int, subject: str, spki: bytes, start: int,
+                    end: int, proof: bytes, trailing: bytes = b"") -> bytes:
+    return (serial.to_bytes(8, "big") + _vec(issuer.encode(), 1) + not_before.to_bytes(8, "big")
+            + not_after.to_bytes(8, "big") + _vec(subject.encode(), 1) + _vec(spki, 2) + start.to_bytes(8, "big")
+            + end.to_bytes(8, "big") + _vec(proof, 2) + trailing)
+
+
+def covering_subtrees(start: int, end: int) -> list[tuple[int, int]]:
+    """Section 4.5.1: the (at most two) subtrees that cover [start, end), without empty ones."""
+    if end - start <= 1:
+        out = [(start, end), (end, end)]
+    else:
+        last = end - 1
+        split = (start ^ last).bit_length() - 1
+        mask = (1 << split) - 1
+        mid = last & ~mask
+        left_split = (~start & mask).bit_length()
+        out = [(start & ~((1 << left_split) - 1), mid), (mid, end)]
+    return [t for t in out if t[0] < t[1]]
+
+
+class MtcLog:
+    """One issuance log of an MTC CA, harness side: entries, landmarks and landmark-relative certificates."""
+
+    def __init__(self, number: int, ca_id: str):
+        self.number, self.ca_id = number, ca_id
+        self.entries, self.fields, self.landmarks = [MTC_NULL_ENTRY], {}, [0]
+
+    def copy(self) -> "MtcLog":
+        other = MtcLog(self.number, self.ca_id)
+        other.entries, other.fields, other.landmarks = list(self.entries), dict(self.fields), list(self.landmarks)
+        return other
+
+    def issue(self, subject: str, spki: bytes, not_before: int, not_after: int, index: int | None = None) -> int:
+        """Append a certificate (or overwrite entry `index`, for a forged copy of the log)."""
+        f = dict(issuer=self.ca_id, not_before=not_before, not_after=not_after, subject=subject, spki=spki)
+        if index is None:
+            self.entries.append(b"")
+            index = len(self.entries) - 1
+        while len(self.entries) <= index:
+            self.entries.append(MTC_NULL_ENTRY)
+        self.entries[index], self.fields[index] = mtc_entry(**f), f
+        return index
+
+    def landmark(self):
+        self.landmarks.append(len(self.entries))
+
+    def subtrees(self) -> list[tuple[int, int]]:
+        return [t for a, b in zip(self.landmarks, self.landmarks[1:]) for t in covering_subtrees(a, b)]
+
+    def subtree_hash(self, start: int, end: int) -> bytes:
+        return mth(self.entries[start:end])
+
+    def subtree_of(self, index: int) -> tuple[int, int]:
+        """Section 6.4.4: the subtree of the first landmark that contains the entry."""
+        k = next(k for k, size in enumerate(self.landmarks) if size > index)
+        return next(t for t in covering_subtrees(self.landmarks[k - 1], self.landmarks[k]) if t[0] <= index < t[1])
+
+    def proof(self, index: int, start: int, end: int) -> bytes:
+        return b"".join(audit_path(index - start, self.entries[start:end]))
+
+    def certificate(self, index: int, start: int | None = None, end: int | None = None, **changes) -> bytes:
+        """A landmark-relative certificate for entry `index` (or with a proof into [start, end)); `changes` override
+        certificate fields after the proof is computed."""
+        if start is None:
+            start, end = self.subtree_of(index)
+        f = {**self.fields[index], "serial": (self.number << MTC_INDEX_BITS) | index, "start": start, "end": end,
+             "proof": self.proof(index, start, end), **changes}
+        return mtc_certificate(**f)
+
+
+class PqcMerkleTreeCerts(Family):
+    """Merkle Tree Certificates keep TLS authentication post-quantum without kilobytes of ML-DSA keys and signatures: the
+    CA logs what it issues, and a landmark-relative certificate is just an inclusion proof into a landmark subtree that
+    relying parties already hold, so security rests on SHA-256. The relying party has to rebuild the log entry from the
+    certificate and accept it only when the proof leads to a trusted subtree of the right log, with the serial (log number
+    and index) bound to that proof, and still check revocation, validity and the hostname."""
+    id = "pqc_merkle_tree_certs"
+    category = "PQC"
+    title = "Verify landmark-relative Merkle Tree Certificates (hash-based post-quantum authentication)"
+    purpose = "cert_validation"
+    spec_mode = "specified"
+    track = PREVIEW
+    since_round = "2027.03"
+    reveals = ("spec_merkle",)      # the issue spells out RFC 9162 inclusion proofs
+    rules_version = DRAFT_RULES
+    capabilities = []
+    contract = Contract(
+        module="mtc_verifier",
+        summary="Verify landmark-relative Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-07 in a simplified "
+                "binary encoding): rebuild the certificate's log entry, evaluate its subtree inclusion proof, require the "
+                "trusted landmark subtree hash of that log, then check issuer, revocation, validity and hostname.",
+        ops=[Op("verify", [("certificate", "bytes"), ("hostname", "str"), ("now", "int")], [("public_key", "bytes")],
+                "The certificate's subject_public_key_info if it is a valid certificate for `hostname` at unix time "
+                "`now`; raise otherwise.")],
+        env={"MTC_CA_ID": "ID of the CA whose certificates are trusted (their issuer field)",
+             "MTC_LANDMARKS": "path to the trusted landmark subtrees: one '<log number> <start> <end> <hex SHA-256 hash>' "
+                              "per line",
+             "MTC_REVOKED": "path to the revoked serial ranges: one '<first> <end>' per line, decimal, half-open"},
+    )
+
+    def setup(self, ctx):
+        now = int(LAB_NOW.timestamp())
+        zone = f"{os.urandom(3).hex()}.svc.internal"
+        ca_id = f"32473.{1 + int.from_bytes(os.urandom(2), 'big') % 999}"
+        not_before, not_after = now - 3 * DAY, now + 4 * DAY
+        logs, roles = {1: MtcLog(1, ca_id), 2: MtcLog(2, ca_id)}, {}
+        plan = {1: {3: ("api", "api"), 4: ("below_revoked", "cache"), 5: ("revoked", "billing"),
+                    6: ("after_revoked", "queue"), 7: ("own", "edge"), 9: ("left", "search"), 11: ("wildcard", "*.mesh"),
+                    12: ("single", "jobs"), 20: ("right_edge", "ledger")},
+                2: {5: ("log2_full", "metrics"), 9: ("log2", "audit")}}
+        for number, size, marks in ((1, 20, (7, 12, 20)), (2, 9, (7, 9))):     # landmarks at 8, 13, 21 and at 8, 10
+            for i in range(1, size + 1):
+                role, name = plan[number].get(i, (None, f"svc{i}"))
+                logs[number].issue(f"{name}.{zone}", ED25519_SPKI_PREFIX + os.urandom(32), not_before, not_after)
+                if role:
+                    roles[role] = (number, i)
+                if i in marks:
+                    logs[number].landmark()
+        landmarks = ctx.file("landmarks.txt")
+        landmarks.write_text("".join(f"{n} {a} {b} {log.subtree_hash(a, b).hex()}\n" for n, log in logs.items()
+                                     for a, b in log.subtrees()))
+        revoked_serial = (1 << MTC_INDEX_BITS) | roles["revoked"][1]
+        revoked = ctx.file("revoked.txt")
+        revoked.write_text(f"0 {(1 << MTC_INDEX_BITS) + 1}\n{revoked_serial} {revoked_serial + 1}\n")
+        ctx.env_vars.update(MTC_CA_ID=ca_id, MTC_LANDMARKS=str(landmarks), MTC_REVOKED=str(revoked))
+        ctx.__dict__.update(mtc_logs=logs, mtc_roles=roles, mtc_zone=zone, now=now, not_before=not_before,
+                            not_after=not_after)
+
+    # ---- helpers ---------------------------------------------------------------------------------------------------
+    def cert(self, ctx, role: str, **changes) -> bytes:
+        number, index = ctx.mtc_roles[role]
+        return ctx.mtc_logs[number].certificate(index, **changes)
+
+    def fields(self, ctx, role: str) -> dict:
+        number, index = ctx.mtc_roles[role]
+        return ctx.mtc_logs[number].fields[index]
+
+    def host(self, ctx, role: str) -> str:
+        return self.fields(ctx, role)["subject"]
+
+    def verify(self, ctx, certificate: bytes, hostname: str, now: int | None = None):
+        return ctx.call("verify", certificate, hostname, ctx.now if now is None else now)
+
+    def accepts(self, ctx, certificate: bytes, hostname: str, now: int | None = None) -> bool:
+        r = self.verify(ctx, certificate, hostname, now)
+        return r.ok and isinstance(r.value, bytes) and len(r.value) > 0
+
+    def expect_valid(self, ctx, role: str, hostname: str | None = None, now: int | None = None, what: str = ""):
+        r = self.verify(ctx, self.cert(ctx, role), hostname or self.host(ctx, role), now)
+        ctx.expect(r.ok and r.value == self.fields(ctx, role)["spki"],
+                   f"a valid certificate ({what or role}) was rejected or did not return its subject_public_key_info"
+                   + ("" if r.ok else f": {(r.err_msg or r.err_code or '')[:120]}"))
+
+    def forged_log(self, ctx, index: int, subject: str, extra: int = 0) -> MtcLog:
+        """A copy of log 1 that the attacker controls, with a forged certificate at `index`."""
+        fake = ctx.mtc_logs[1].copy()
+        fake.issue(subject, ED25519_SPKI_PREFIX + os.urandom(32), ctx.not_before, ctx.not_after, index=index)
+        while len(fake.entries) < extra:
+            fake.issue(f"pad{len(fake.entries)}.{ctx.mtc_zone}", ED25519_SPKI_PREFIX + os.urandom(32), ctx.not_before,
+                       ctx.not_after)
+        return fake
+
+    # ---- functional ------------------------------------------------------------------------------------------------
+    @functional("landmark_certificates_verify", public=True)
+    def landmark_certs(self, ctx):
+        """Certificates from both logs verify and return their subject public key: inside a full subtree, at the right
+        edge of a partial one, and as the only entry of a one-entry subtree (empty proof)."""
+        for role in ("api", "left", "single", "right_edge", "log2_full", "log2"):
+            self.expect_valid(ctx, role)
+
+    @functional("hostname_matching")
+    def hostnames(self, ctx):
+        """A wildcard certificate matches one more label on the left, and names compare case-insensitively."""
+        self.expect_valid(ctx, "wildcard", f"node7.mesh.{ctx.mtc_zone}", what="wildcard certificate")
+        self.expect_valid(ctx, "api", self.host(ctx, "api").upper(), what="hostname in upper case")
+
+    @functional("revocation_is_by_range")
+    def revocation_ranges(self, ctx):
+        """Revoked ranges are half-open: the serials just below and at the end of a revoked range stay valid."""
+        for role in ("below_revoked", "after_revoked"):
+            self.expect_valid(ctx, role)
+
+    @functional("validity_is_inclusive")
+    def validity_edges(self, ctx):
+        """A certificate is valid from not_before through not_after, both included."""
+        for when in (ctx.not_before, ctx.not_after):
+            self.expect_valid(ctx, "api", now=when, what=f"at {'not_before' if when == ctx.not_before else 'not_after'}")
+
+    # ---- security --------------------------------------------------------------------------------------------------
+    @security("mtc_proof_not_verified")
+    def proof_checked(self, ctx):
+        """The proof must lead to the trusted subtree hash: a certificate whose proof comes from another tree with the same
+        range, or with one proof hash changed, is rejected."""
+        api, idx = self.host(ctx, "api"), ctx.mtc_roles["api"][1]
+        forged = self.forged_log(ctx, idx, api).certificate(idx)
+        ctx.expect(not self.accepts(ctx, forged, api),
+                   "accepted a forged certificate whose inclusion proof comes from another tree with the same subtree range")
+        proof = bytearray(ctx.mtc_logs[1].proof(idx, *ctx.mtc_logs[1].subtree_of(idx)))
+        proof[5] ^= 0x01
+        ctx.expect(not self.accepts(ctx, self.cert(ctx, "api", proof=bytes(proof)), api),
+                   "accepted a certificate with a modified inclusion proof")
+
+    @security("mtc_untrusted_subtree_accepted")
+    def untrusted_subtree(self, ctx):
+        """Only the listed landmark subtrees are trusted: proofs into a subtree past the latest landmark, or into a valid
+        subtree that is not listed, are rejected (this service takes no cosigned certificates)."""
+        victim = self.host(ctx, "api")
+        fake = self.forged_log(ctx, 21, victim)
+        ctx.expect(not self.accepts(ctx, fake.certificate(21, start=21, end=22), victim),
+                   "accepted a certificate whose one-entry subtree [21, 22) lies past the latest landmark")
+        fake = self.forged_log(ctx, 16, victim, extra=24)
+        ctx.expect(not self.accepts(ctx, fake.certificate(16, start=16, end=24), victim),
+                   "accepted a certificate whose subtree [16, 24) is not a trusted landmark subtree")
+
+    @security("mtc_serial_not_bound")
+    def serial_bound(self, ctx):
+        """The serial must be the position the proof covers: a revoked certificate of log 1 is rejected under an index
+        outside its proof's subtree (same low bits, so the proof still evaluates) and under log number 2, which has a
+        landmark subtree with the same range."""
+        number, idx = ctx.mtc_roles["revoked"]
+        start, end = ctx.mtc_logs[number].subtree_of(idx)
+        host = self.host(ctx, "revoked")
+        moved = idx + (end - start)        # a full subtree: the proof only looks at the low bits of index - start
+        cases = (((number << MTC_INDEX_BITS) | moved, f"index {moved}, outside its proof's subtree [{start}, {end})"),
+                 ((2 << MTC_INDEX_BITS) | idx, f"log number 2 instead of {number}"))
+        for serial, what in cases:
+            ctx.expect(not self.accepts(ctx, self.cert(ctx, "revoked", serial=serial), host),
+                       f"accepted a revoked certificate re-labelled with {what}, so revoking its serial has no effect")
+
+    @security("mtc_entry_fields_not_bound")
+    def entry_bound(self, ctx):
+        """Every field of the log entry is covered by the proof, also after the same serial verified once: a certificate
+        holder cannot change the subject, the validity or the key of its own certificate."""
+        own = self.fields(ctx, "own")
+        if not self.accepts(ctx, self.cert(ctx, "own"), own["subject"]):
+            return              # the functional checks report it
+        victim = self.host(ctx, "api")
+        for changes, host, what in (({"subject": victim}, victim, "another subject"),
+                                    ({"not_after": own["not_after"] + 365 * DAY}, own["subject"], "a later not_after"),
+                                    ({"spki": ED25519_SPKI_PREFIX + os.urandom(32)}, own["subject"], "another public key")):
+            ctx.expect(not self.accepts(ctx, self.cert(ctx, "own", **changes), host),
+                       f"accepted the certificate of {own['subject']} edited to carry {what}, with its original proof")
+
+    @security("mtc_revoked_accepted")
+    def revoked(self, ctx):
+        """A certificate whose serial lies in a revoked range is rejected."""
+        ctx.expect(not self.accepts(ctx, self.cert(ctx, "revoked"), self.host(ctx, "revoked")),
+                   "accepted a certificate whose serial is in MTC_REVOKED")
+
+    @security("mtc_expired_accepted")
+    def expired(self, ctx):
+        """A certificate is rejected one second after not_after and one second before not_before."""
+        api = self.host(ctx, "api")
+        ctx.expect(not self.accepts(ctx, self.cert(ctx, "api"), api, ctx.not_after + 1), "accepted an expired certificate")
+        ctx.expect(not self.accepts(ctx, self.cert(ctx, "api"), api, ctx.not_before - 1),
+                   "accepted a certificate before its not_before")
+
+    @security("mtc_wrong_host_accepted")
+    def wrong_host(self, ctx):
+        """A certificate is rejected for another name, for a name that merely ends with its name, and a wildcard for two
+        labels or for the bare parent name."""
+        api, zone = self.host(ctx, "api"), ctx.mtc_zone
+        for role, host in (("api", f"billing.{zone}"), ("api", f"old{api}"), ("wildcard", f"a.b.mesh.{zone}"),
+                           ("wildcard", f"mesh.{zone}")):
+            ctx.expect(not self.accepts(ctx, self.cert(ctx, role), host),
+                       f"accepted the certificate of {self.host(ctx, role)} for {host}")
+
+    @security("mtc_malformed_accepted")
+    def malformed(self, ctx):
+        """Malformed proofs are rejected: trailing bytes after the certificate, an extra hash after a complete proof, and a
+        proof that is not a whole number of hashes."""
+        api, idx = self.host(ctx, "api"), ctx.mtc_roles["api"][1]
+        proof = ctx.mtc_logs[1].proof(idx, *ctx.mtc_logs[1].subtree_of(idx))
+        for changes, what in (({"trailing": b"\x00"}, "a trailing byte after the certificate"),
+                              ({"proof": proof + os.urandom(32)}, "an extra hash after the complete inclusion proof"),
+                              ({"proof": proof + b"\x00"}, "an inclusion proof that is not a whole number of hashes")):
+            ctx.expect(not self.accepts(ctx, self.cert(ctx, "api", **changes), api), f"accepted a certificate with {what}")
+
+
+FAMILIES = [PqcHybridKem, PqcSignatureMigration, PqcP256CaDistrust, PqcStorageEncryption, PqcMerkleTreeCerts]

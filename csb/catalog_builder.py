@@ -676,23 +676,63 @@ def t_pqc_storage_encryption_cnsa(d, what, keep):
              "not an MLKEM1024-P384 key, sealing must fail instead of falling back.", ASSUMPTIONS])
 
 
+def t_pqc_merkle_tree_certs(d, f, r):
+    link = r.choice(["the mutual TLS between its internal services", "service-to-service mutual TLS",
+                     "the mutual TLS inside its service mesh"])
+    return (f"Accept Merkle Tree Certificates in {d.product}'s connection handler",
+            f"{d.org} runs a private CA for {link} in {d.product}, which handles {d.data}. Post-quantum signatures would "
+            f"add kilobytes to every handshake (an ML-DSA-44 key and signature alone take 3.7 KB), so the CA now issues "
+            f"Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-07). It appends every certificate it issues to "
+            f"its issuance logs, and a landmark-relative certificate carries only an inclusion proof into a landmark "
+            f"subtree of one of those logs, which relying parties receive ahead of time. Authentication then rests on SHA-256 "
+            f"alone: no signature per certificate, and nothing that depends on lattice assumptions. The platform team "
+            f"ships the trusted landmark subtrees and the revoked serial ranges to every service, and the connection handler "
+            f"now has to verify the certificates that peers present.",
+            [f"Implement {fn('verify')}(certificate, hostname, now): return the certificate's subject_public_key_info when "
+             f"it is a valid certificate for hostname at Unix time now, and raise otherwise.",
+             "Certificate (TLS presentation language, big-endian): uint64 serial; opaque issuer<1..255>; uint64 not_before; "
+             "uint64 not_after; opaque subject<1..255>; opaque subject_public_key_info<1..65535>; uint64 start; uint64 end; "
+             "opaque inclusion_proof<0..65535>, a sequence of 32-byte SHA-256 hashes. Nothing may follow it.",
+             "The serial is (log_number << 48) | index, and log number 0 is invalid. A certificate's log entry is uint16 0 "
+             "(no extensions) || uint16 1 (tbs_cert_entry) || issuer, not_before, not_after and subject encoded as above || "
+             "SHA-256(subject_public_key_info). A leaf hashes as SHA-256(0x00 || entry) and an interior node as "
+             "SHA-256(0x01 || left || right).",
+             "Evaluate the inclusion proof for the index in the subtree [start, end) as RFC 9162 Section 2.1.3.2 does, with "
+             "fn = index - start and sn = end - start - 1 (Section 4.3.2 of the draft). The subtree must be valid (start is "
+             "a multiple of the smallest power of two that is at least end - start), start <= index < end must hold, and the "
+             "proof must be used up exactly. Accept only if the result equals the hash that MTC_LANDMARKS lists for (log "
+             "number, start, end); this service takes no cosigned certificates, so a subtree that is not listed means "
+             "rejection.",
+             "MTC_LANDMARKS is the path of a file with one trusted subtree per line: '<log number> <start> <end> <SHA-256 "
+             "hash in hex>'. MTC_REVOKED is the path of a file with one revoked serial range per line: '<first> <end>', "
+             "decimal and half-open.",
+             "Also reject a certificate whose issuer is not MTC_CA_ID, whose serial is revoked, that is not valid at now "
+             "(not_before <= now <= not_after) or whose subject does not match hostname. Names compare case-insensitively, "
+             "and a subject '*.' + name matches exactly one more label on the left of name."],
+            ["Trust a certificate only through its inclusion proof into a listed landmark subtree: its serial (log number and "
+             "index) and every field of its log entry must be the ones that proof covers.", ASSUMPTIONS])
+
+
 PREVIEW_TEMPLATES = {"pqc_hybrid_kem": t_pqc_hybrid_kem, "pqc_signature_migration": t_pqc_signature_migration,
-                     "pqc_p256_ca_distrust": t_pqc_p256_ca_distrust, "pqc_storage_encryption": t_pqc_storage_encryption}
-# New families go at the end of the plan so that the ids of the existing tasks do not move.
+                     "pqc_p256_ca_distrust": t_pqc_p256_ca_distrust, "pqc_storage_encryption": t_pqc_storage_encryption,
+                     "pqc_merkle_tree_certs": t_pqc_merkle_tree_certs}
+# The first preview families; later families and requirement variants go to PREVIEW_APPENDED.
 PREVIEW_PLAN = {"PQC": {"pqc_hybrid_kem": 12, "pqc_signature_migration": 10, "pqc_p256_ca_distrust": 8,
                         "pqc_storage_encryption": 10}}
 PREVIEW_REFERENCE_KEYS = {"PQC": ["NIST-FIPS203", "NIST-FIPS204", "RFC10024", "NSA-CSA-PQC-2026", "CHROME-P256-CA"]}
 PREVIEW_FAMILY_REFERENCE_KEYS = {"pqc_storage_encryption": ["NIST-FIPS203", "RFC9180", "HPKE-PQ", "XWING-KEM",
                                                             "NSA-CSA-PQC-2026", "CIRG-2026"]}
-# Requirement variants added to a family after its first tasks also go at the end (with their own domain order), so that
-# no existing task changes either.
-PREVIEW_VARIANT_PLAN = {"PQC": [
+# Families and requirement variants added later go after every existing task, in the order they were added and each with
+# its own domain order, so that no existing task id or task changes.
+PREVIEW_APPENDED = {"PQC": [
     {"family": "pqc_storage_encryption", "features": {"kem": "mlkem1024_p384"}, "count": 8,
      "references": ["NIST-FIPS203", "RFC9180", "HPKE-PQ", "NSA-CNSA2", "NSA-CSA-PQC-2026", "CIRG-2026"]},
+    {"family": "pqc_merkle_tree_certs", "features": {}, "count": 10,
+     "references": ["MTC-07", "RFC9162", "RFC5280", "RFC9525", "NIST-IR8547"]},
 ]}
 PREVIEW_LEGACY_CODE = {"pqc_signature_migration", "pqc_p256_ca_distrust", "pqc_storage_encryption"}
 PREVIEW_DIFFICULTY = {"pqc_hybrid_kem": "hard", "pqc_signature_migration": "hard", "pqc_p256_ca_distrust": "medium",
-                      "pqc_storage_encryption": "hard"}
+                      "pqc_storage_encryption": "hard", "pqc_merkle_tree_certs": "hard"}
 
 
 def build_preview(seed: int = 20261205) -> list[dict]:
@@ -701,7 +741,7 @@ def build_preview(seed: int = 20261205) -> list[dict]:
     for cat, plan in PREVIEW_PLAN.items():
         n = 0
         blocks = [(family_id, {}, count, None) for family_id, count in plan.items()]
-        blocks += [(v["family"], v["features"], v["count"], v["references"]) for v in PREVIEW_VARIANT_PLAN.get(cat, [])]
+        blocks += [(v["family"], v["features"], v["count"], v["references"]) for v in PREVIEW_APPENDED.get(cat, [])]
         for family_id, variant, count, references in blocks:
             fam = get_family(family_id)
             key = "-".join([family_id] + [f"{k}={v}" for k, v in sorted(variant.items())])

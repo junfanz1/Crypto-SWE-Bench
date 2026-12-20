@@ -379,7 +379,7 @@ def test_cipher_migration_tamper_probe_attacks_the_new_format_only():
 def test_preview_catalog_is_separate_and_valid():
     from csb import catalog
     preview = catalog.load_track("pqc-preview")
-    assert catalog.validate_preview(preview) == [] and len(preview) == 48
+    assert catalog.validate_preview(preview) == [] and len(preview) == 58
     assert {t["rules_version"] for t in preview} == {"2027.03-rc1"} and not {t["id"] for t in preview} & {t["id"] for t in catalog.load()}
     assert len(catalog.load()) == 500 and catalog.validate() == []
 
@@ -466,6 +466,27 @@ def test_requirement_variant_has_its_own_contract_and_language_requirements():
     assert "MLKEM1024-P384" in stub and "X-Wing" not in stub
     assert requirements(xwing[0]) == ["ml_kem", "x25519"] and requirements(cnsa[0]) == ["ml_kem"]
     assert applicability(cnsa[0], "java")[0] and not applicability(cnsa[0], "go")[0]
+
+
+def test_mtc_harness_and_reference_follow_the_draft_examples():
+    """draft-ietf-plants-merkle-tree-certs-07: [5, 13) is covered by [4, 8) and [8, 13) (Section 4.5.1), and the inclusion
+    proof of entry 10 in [8, 13) is MTH({d[11]}), MTH(D[8:10]), MTH({d[12]}) (Section 4.3.1); the reference's Section
+    4.3.2 evaluation of that proof yields the subtree hash and refuses the index outside the subtree."""
+    import importlib.util
+    from csb.families.pqc import covering_subtrees
+    from csb.families.spec import audit_path, mth
+    assert covering_subtrees(5, 13) == [(4, 8), (8, 13)] and covering_subtrees(8, 13) == [(8, 12), (12, 13)]
+    d = [b"entry %d" % i for i in range(13)]
+    proof = audit_path(10 - 8, d[8:13])
+    assert proof == [mth([d[11]]), mth(d[8:10]), mth([d[12]])]
+    path = Path(__file__).parent.parent / "reference" / "python" / "pqc_merkle_tree_certs" / "mtc_verifier.py"
+    spec = importlib.util.spec_from_file_location("mtc_verifier", path)
+    ref = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ref)
+    leaf = hashlib.sha256(b"\x00" + d[10]).digest()
+    assert ref._evaluate(10, leaf, 8, 13, proof) == mth(d[8:13])
+    with pytest.raises(ValueError):
+        ref._evaluate(10 + 8, leaf, 8, 13, proof)
 
 
 def test_families_join_the_splits_from_their_round():

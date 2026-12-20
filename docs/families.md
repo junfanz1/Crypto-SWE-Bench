@@ -48,6 +48,7 @@ Generated; do not edit by hand. Category PQC is the post-quantum track (rule set
 | SPEC | `spec_totp` | specified | 4 | 2 | 2 | TOTP (RFC 6238) generation and verification |
 | SPEC | `spec_x25519_hkdf` | specified | 3 | 1 | 2 | X25519 + HKDF-SHA256 key agreement |
 | PQC | `pqc_hybrid_kem` | constrained | 12 | 2 | 7 | Hybrid X25519 + ML-KEM-768 key establishment (preview) |
+| PQC | `pqc_merkle_tree_certs` | specified | 10 | 4 | 8 | Verify landmark-relative Merkle Tree Certificates (hash-based post-quantum authentication) (preview) |
 | PQC | `pqc_p256_ca_distrust` | constrained | 8 | 3 | 7 | Stop trusting P-256 CA keys from the cut-off date (preview) |
 | PQC | `pqc_signature_migration` | constrained | 10 | 3 | 7 | Move release signing from Ed25519 to hybrid ML-DSA-65 + Ed25519 signatures (preview) |
 | PQC | `pqc_storage_encryption` | constrained | 18 | 6 | 16 | Move archive encryption from classical HPKE to hybrid HPKE (X-Wing, or MLKEM1024-P384 for CNSA 2.0) (preview) |
@@ -98,6 +99,7 @@ Generated; do not edit by hand. Category PQC is the post-quantum track (rule set
 - `spec_totp`: `otp_replay_accepted`, `otp_window_too_wide`
 - `spec_x25519_hkdf`: `low_order_point_accepted`, `raw_shared_secret_used`
 - `pqc_hybrid_kem`: `hybrid_classical_component_ignored`, `hybrid_pq_component_ignored`, `kem_ephemeral_reused`, `kem_malformed_input_accepted`, `low_order_point_accepted`, `raw_shared_secret_used`
+- `pqc_merkle_tree_certs`: `mtc_entry_fields_not_bound`, `mtc_expired_accepted`, `mtc_malformed_accepted`, `mtc_proof_not_verified`, `mtc_revoked_accepted`, `mtc_serial_not_bound`, `mtc_untrusted_subtree_accepted`, `mtc_wrong_host_accepted`
 - `pqc_p256_ca_distrust`: `chain_bad_signature_accepted`, `chain_expired_accepted`, `chain_untrusted_root_accepted`, `chain_wrong_name_accepted`, `p256_ca_accepted_after_cutoff`, `p256_ca_grandfathered`
 - `pqc_signature_migration`: `classical_sig_after_cutoff_accepted`, `dual_signature_downgrade`, `legacy_sig_generated`, `pq_sig_context_not_bound`, `sig_garbage_accepted`, `sig_tamper_accepted`, `sig_wrong_key_accepted`
 - `pqc_storage_encryption`: `context_swap_accepted`, `deterministic_ciphertext`, `ecb_pattern`, `iv_prefix_leak`, `kem_ephemeral_reused`, `kem_malformed_input_accepted`, `keystream_reuse`, `legacy_archive_written`, `nonce_reuse_after_restart`, `nonce_reuse_concurrent`, `plaintext_visible`, `pq_fallback_to_classical`, `pq_parameter_downgrade`, `tamper_accepted`, `truncation_accepted`, `wrong_key_accepted`
